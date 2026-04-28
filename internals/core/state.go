@@ -9,8 +9,10 @@ const (
 )
 
 type volatileState struct {
-	commitIndex uint64
-	lastApplied uint64
+	commitIndex  uint64
+	lastApplied  uint64
+	lastLogIndex uint64
+	lastLogTerm  uint64
 }
 
 type persistentState struct {

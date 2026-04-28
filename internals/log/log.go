@@ -1,15 +1,15 @@
 package log
 
-type LogEntry[T any] struct {
+type LogEntry struct {
 	Index   uint64
 	Term    uint64
-	Command T
+	Command []byte
 }
 
-type LogStore[T any] interface {
+type LogStore interface {
 	GetLastIndex() uint64
 	GetLastTerm() uint64
-	GetEntry(index uint64) LogEntry[T]
-	Append(entries []LogEntry[T])
+	GetEntry(index uint64) LogEntry
+	Append(entries []LogEntry)
 	DeleteFrom(index uint64)
 }

@@ -1,21 +1,37 @@
 package main
 
 import (
+	"context"
+	"flag"
 	"log"
 
 	"github.com/ndbeloved/internals/core"
 	"github.com/ndbeloved/internals/peer"
-	"github.com/ndbeloved/internals/storage"
+	"github.com/ndbeloved/internals/rpcTransport/grpc"
 )
 
 func main() {
-	peers := []peer.Peer{
-		peer.Peer{Id: "node1", Address: "192.0.0.1:01"},
-	}
-	storage, err := storage.NewStorage("raft.db")
-	if err != nil {
-		log.Fatal(err)
-	}
+	id := flag.String("id", "node1", "The unique identifier of the node")
+	flag.Parse()
 
-	raftNode := core.NewRaftNode("node1", peers)
+	//check id exist in defined peers
+	idExistInConf := peer.Exist(*id)
+	if !idExistInConf {
+		log.Fatalf("Error: ID %s doesn't exist in configuration", *id)
+	}
+	peers := peer.ConfiguredPeers()
+	p := peer.FindPeer(*id)
+
+	raftNode, err := core.NewRaftNode(p.Id, peers)
+	if err != nil {
+		log.Fatalf("Critical Error: %v", err)
+	}
+	go func() {
+		if err := grpc.StartServer(raftNode, p.Address); err != nil {
+			log.Fatal(err)
+		}
+	}()
+
+	go raftNode.Run(context.Background())
+	select {}
 }

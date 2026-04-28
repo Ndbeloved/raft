@@ -11,11 +11,11 @@ type LoadStateResponse struct {
 	VotedFor    string
 }
 
-type LoadLogsResponse[T any] []log.LogEntry[T]
+type LoadLogsResponse []log.LogEntry
 
-type Storage[T any] interface {
+type Storage interface {
 	SaveState(ctx context.Context, term uint64, votedForId string) error
-	LoadState(ctx context.Context) LoadStateResponse
-	LoadLogs(ctx context.Context) LoadLogsResponse[T]
-	LoadLastLog(ctx context.Context) (log.LogEntry[T], error)
+	LoadState(ctx context.Context) (LoadStateResponse, error)
+	LoadLogs(ctx context.Context, start uint64) (LoadLogsResponse, error)
+	LoadLastLog(ctx context.Context) (log.LogEntry, error)
 }

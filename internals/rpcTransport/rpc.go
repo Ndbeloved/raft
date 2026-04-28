@@ -3,6 +3,7 @@ package rpctransport
 import (
 	"context"
 
+	"github.com/ndbeloved/internals/log"
 	"github.com/ndbeloved/internals/peer"
 )
 
@@ -32,12 +33,12 @@ type RequestVoteResult struct {
 
 func (RequestVoteResult) isRpc() {}
 
-type AppendEntriesRequest[T any] struct {
+type AppendEntriesRequest struct {
 	Term         uint64
 	LeaderId     string
 	PrevLogIndex uint64
 	PrevLogTerm  uint64
-	Entries      []T
+	Entries      []log.LogEntry
 	LeaderCommit uint64
 }
 
@@ -46,26 +47,25 @@ type AppendEntriesResponse struct {
 	Success bool
 }
 
-type AppendEntriesRPC[T any] struct {
-	Req  AppendEntriesRequest[T]
+type AppendEntriesRPC struct {
+	Req  AppendEntriesRequest
 	Resp chan AppendEntriesResponse
 }
 
-func (AppendEntriesRPC[T]) isRpc() {}
+func (AppendEntriesRPC) isRpc() {}
 
-type AppendEntriesResult[T any] struct {
+type AppendEntriesResult struct {
 	Peer peer.Peer
 	Resp AppendEntriesResponse
 }
 
-func (AppendEntriesResult[T]) isRpc() {}
+func (AppendEntriesResult) isRpc() {}
 
 type RPC interface {
 	isRpc()
 }
 
-type RpcTransport[T any] interface {
-	GetRpcChan() chan RPC
-	RequestVote(peer peer.Peer, req RequestVoteRequest) (RequestVoteResult, error)
-	AppendEntries(ctx context.Context, peer peer.Peer, req AppendEntriesRequest[T]) (AppendEntriesResponse, error)
+type RpcTransport interface {
+	RequestVote(ctx context.Context, peer peer.Peer, req RequestVoteRequest) (RequestVoteResponse, error)
+	AppendEntries(ctx context.Context, peer peer.Peer, req AppendEntriesRequest) (AppendEntriesResponse, error)
 }

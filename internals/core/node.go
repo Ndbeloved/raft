@@ -2,36 +2,63 @@ package core
 
 import (
 	"context"
-	"strings"
+	"fmt"
+	"sync"
 	"time"
 
+	lg "log"
+
 	"github.com/ndbeloved/internals/log"
+	sqlitestore "github.com/ndbeloved/internals/log/sqlite_store"
 	"github.com/ndbeloved/internals/peer"
 	rpctransport "github.com/ndbeloved/internals/rpcTransport"
+	"github.com/ndbeloved/internals/rpcTransport/grpc"
 	"github.com/ndbeloved/internals/storage"
 )
 
-type RaftNode[T any] struct {
+type RaftNode struct {
+	mu              sync.Mutex
 	state           *raftState
-	log             *log.LogStore[T]
+	log             log.LogStore
 	peers           []peer.Peer
-	rpc             rpctransport.RpcTransport[T]
-	rpcCh           chan rpctransport.RPC
+	rpc             rpctransport.RpcTransport
+	inboundRpcCh    chan rpctransport.RPC
+	resultCh        chan rpctransport.RPC
 	electionTimer   *ElectionTimer
-	storage         storage.Storage[T]
+	storage         storage.Storage
 	heartbeatTicker *time.Ticker
 	heatbeatStopCh  chan bool
+	snapshot        chan bool
 }
 
-func NewRaftNode[T any](id string, peers []peer.Peer, log *log.LogStore[T], rpc rpctransport.RpcTransport[T], storage storage.Storage[T]) *RaftNode[T] {
-	persistedState := storage.LoadState(context.Background())
-	raftNode := &RaftNode[T]{
+func NewRaftNode(id string, peers []peer.Peer) (*RaftNode, error) {
+	rpcClient, err := grpc.NewGRPCClient(peers)
+	if err != nil {
+		return nil, fmt.Errorf("setting up grpc client: %w", err)
+	}
+	dbName := fmt.Sprintf("raft-%s.db", id)
+	storage, err := storage.NewStorage(dbName)
+	if err != nil {
+		return nil, fmt.Errorf("setting up persistent layer: %w", err)
+	}
+
+	persistedState, err := storage.LoadState(context.Background())
+	if err != nil {
+		return nil, fmt.Errorf("loading persistent state: %w", err)
+	}
+
+	logStore := sqlitestore.NewLogStore()
+
+	raftNode := &RaftNode{
 		peers:          peers,
-		log:            log,
-		rpc:            rpc,
-		rpcCh:          make(chan rpctransport.RPC),
+		log:            logStore,
+		rpc:            rpcClient,
+		inboundRpcCh:   make(chan rpctransport.RPC, len(peers)),
+		resultCh:       make(chan rpctransport.RPC, len(peers)),
 		heatbeatStopCh: make(chan bool),
+		snapshot:       make(chan bool),
 		storage:        storage,
+		electionTimer:  NewElectionTimer(),
 		state: &raftState{
 			id:   id,
 			role: FOLLOWER,
@@ -43,27 +70,41 @@ func NewRaftNode[T any](id string, peers []peer.Peer, log *log.LogStore[T], rpc 
 				commitIndex: 0,
 				lastApplied: 0,
 			},
+			candidateState: &candidateState{votes: 0},
 		},
 	}
-	return raftNode
+	return raftNode, nil
 }
 
-func (rn *RaftNode[T]) Run(ctx context.Context) {
+func (rn *RaftNode) Run(ctx context.Context) {
+	go rn.takeStateSnapshot(ctx)
+	rn.electionTimer.Reset()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-rn.electionTimer.C():
-			rn.startElection()
-		case rpc := <-rn.rpcCh:
+			if rn.state.role != LEADER {
+				if err := rn.startElection(); err != nil {
+					lg.Println("election error:", err)
+				}
+			}
+		// handles RequestVoteRPC, AppendEntriesRPC
+		case rpc := <-rn.inboundRpcCh:
+			rn.handleRpc(rpc)
+		// handles RequestVoteResult, AppendEntriesResult
+		case rpc := <-rn.resultCh:
 			rn.handleRpc(rpc)
 		}
 	}
 }
 
-func (rn *RaftNode[T]) handleRequestVote(req rpctransport.RequestVoteRequest) rpctransport.RequestVoteResponse {
+func (rn *RaftNode) GetChan() chan rpctransport.RPC {
+	return rn.inboundRpcCh
+}
+
+func (rn *RaftNode) handleRequestVote(req rpctransport.RequestVoteRequest) rpctransport.RequestVoteResponse {
 	var currentTerm uint64 = rn.state.persistent.currentTerm
-	var votedFor string = rn.state.persistent.votedFor
 	if req.Term < currentTerm {
 		return rpctransport.RequestVoteResponse{
 			Term:        rn.state.persistent.currentTerm,
@@ -72,72 +113,108 @@ func (rn *RaftNode[T]) handleRequestVote(req rpctransport.RequestVoteRequest) rp
 	}
 	if req.Term > currentTerm {
 		currentTerm = req.Term
+		rn.state.persistent.currentTerm = req.Term
+		rn.state.persistent.votedFor = ""
+		rn.assignRole(FOLLOWER)
 	}
+	votedFor := rn.state.persistent.votedFor
+	canVote := (votedFor == "" || votedFor == req.CandidateId) &&
+		req.LastLogIndex >= rn.state.volatile.lastLogIndex
 
-	lastLog, err := rn.storage.LoadLastLog(context.Background())
-	if err != nil {
-
-	}
-	if strings.TrimSpace(votedFor) == "" && req.LastLogIndex >= lastLog.Index {
-		return rpctransport.RequestVoteResponse{
-			Term:        currentTerm,
-			VoteGranted: true,
+	if canVote {
+		rn.state.persistent.votedFor = req.CandidateId
+		select {
+		case rn.snapshot <- true:
+		default:
 		}
+		rn.electionTimer.Reset()
+		return rpctransport.RequestVoteResponse{Term: req.Term, VoteGranted: true}
 	}
 
 	return rpctransport.RequestVoteResponse{
-		Term:        0,
+		Term:        rn.state.persistent.currentTerm,
 		VoteGranted: false,
 	}
 }
 
-func (rn *RaftNode[T]) handleAppendEntries(req rpctransport.AppendEntriesRequest[T]) rpctransport.AppendEntriesResponse {
+func (rn *RaftNode) handleAppendEntries(req rpctransport.AppendEntriesRequest) rpctransport.AppendEntriesResponse {
+	lg.SetFlags(lg.LstdFlags | lg.Lmicroseconds)
+	if req.Term < rn.state.persistent.currentTerm {
+		return rpctransport.AppendEntriesResponse{Term: rn.state.persistent.currentTerm, Success: false}
+	}
+
 	rn.electionTimer.Reset()
-	if rn.state.role != FOLLOWER {
-		rn.assignRole(FOLLOWER)
+	lg.Printf("Append Entries [TERM: %v] from [NODE: %s]\n", rn.state.persistent.currentTerm, req.LeaderId)
+
+	if req.Term >= rn.state.persistent.currentTerm {
+		rn.state.persistent.currentTerm = req.Term
+		rn.state.persistent.votedFor = ""
+
+		//take snapshot
+		select {
+		case rn.snapshot <- true:
+		default: // already a pending save
+		}
+		if rn.state.role != FOLLOWER {
+			rn.assignRole(FOLLOWER)
+		}
 	}
 	return rpctransport.AppendEntriesResponse{
 		Term:    0,
-		Success: false,
+		Success: true,
 	}
 }
 
-func (rn *RaftNode[T]) startElection() error {
+func (rn *RaftNode) startElection() error {
+	lg.SetFlags(lg.LstdFlags | lg.Lmicroseconds)
 	nextTerm := rn.state.persistent.currentTerm + 1
-	if err := rn.storage.SaveState(context.Background(), nextTerm, rn.state.id); err != nil {
-		return err
-	}
+	lg.Printf("[ELECTION] Node \"%s\" started an Election term %v \n", rn.state.id, nextTerm)
 	rn.state.persistent.currentTerm = nextTerm
 	rn.assignRole(CANDIDATE)
+	rn.state.candidateState.votes = 1
 	rn.state.persistent.votedFor = rn.state.id
-	lastLog, err := rn.storage.LoadLastLog(context.Background())
-	if err != nil {
-		return err
+	select {
+	case rn.snapshot <- true:
+	default:
 	}
+	rn.electionTimer.Reset()
 	voteRequest := rpctransport.RequestVoteRequest{
 		Term:         rn.state.persistent.currentTerm,
 		CandidateId:  rn.state.id,
-		LastLogIndex: lastLog.Index,
-		LastLogTerm:  lastLog.Term,
+		LastLogIndex: rn.state.volatile.lastLogIndex,
+		LastLogTerm:  rn.state.volatile.lastLogTerm,
 	}
+
+	voteCtx, _ := context.WithTimeout(context.Background(), 10*time.Second)
 	for _, v := range rn.peers {
-		go func() {
-			resp, err := rn.rpc.RequestVote(v, voteRequest)
+		if v.Id == rn.state.id {
+			continue
+		}
+		go func(peer peer.Peer) {
+			resp, err := rn.rpc.RequestVote(voteCtx, peer, voteRequest)
 			if err != nil {
+				lg.Println("Vote request err: %w", err)
 				return
 			}
-			rn.rpcCh <- resp
-		}()
+			select {
+			case rn.resultCh <- rpctransport.RequestVoteResult{
+				Peer: peer,
+				Resp: resp,
+			}:
+			case <-voteCtx.Done():
+				lg.Println("ctx expired before sending vote result from:", peer.Id)
+			}
+		}(v)
 	}
 	return nil
 }
 
-func (rn *RaftNode[T]) handleRpc(msg rpctransport.RPC) {
+func (rn *RaftNode) handleRpc(msg rpctransport.RPC) {
 	switch m := msg.(type) {
 	case rpctransport.RequestVoteRPC:
 		resp := rn.handleRequestVote(m.Req)
 		m.Resp <- resp
-	case rpctransport.AppendEntriesRPC[T]:
+	case rpctransport.AppendEntriesRPC:
 		resp := rn.handleAppendEntries(m.Req)
 		m.Resp <- resp
 	case rpctransport.RequestVoteResult:
@@ -145,18 +222,25 @@ func (rn *RaftNode[T]) handleRpc(msg rpctransport.RPC) {
 	}
 }
 
-func (rn *RaftNode[T]) assignRole(role NodeRole) {
+func (rn *RaftNode) assignRole(role NodeRole) {
+	lg.SetFlags(lg.LstdFlags | lg.Lmicroseconds)
 	rn.state.role = role
 	switch role {
 	case LEADER:
+		lg.Printf("[ELECTION] Node \"%s\" just won election for term %v\n", rn.state.id, rn.state.persistent.currentTerm)
+		rn.electionTimer.Stop()
 		rn.startHeartbeat()
 	case FOLLOWER:
-		rn.heartbeatTicker.Stop()
+		if rn.heartbeatTicker != nil {
+			rn.heartbeatTicker.Stop()
+		}
+		rn.electionTimer.Reset()
+	case CANDIDATE:
 		rn.electionTimer.Reset()
 	}
 }
 
-func (rn *RaftNode[T]) startHeartbeat() {
+func (rn *RaftNode) startHeartbeat() {
 	rn.heartbeatTicker = time.NewTicker(50 * time.Millisecond)
 	go func() {
 		for {
@@ -171,39 +255,50 @@ func (rn *RaftNode[T]) startHeartbeat() {
 	}()
 }
 
-func (rn *RaftNode[T]) broadcastHeartbeat() {
+func (rn *RaftNode) broadcastHeartbeat() {
+	term := rn.state.persistent.currentTerm
+	leaderId := rn.state.id
+	lastLogIndex := rn.state.volatile.lastLogIndex
+	lastLogTerm := rn.state.volatile.lastLogTerm
+	commitIndex := rn.state.volatile.commitIndex
 	for _, peer := range rn.peers {
-		go rn.sendHeartbeat(peer)
+		if peer.Id == rn.state.id {
+			continue
+		}
+		go rn.sendHeartbeat(peer, term, leaderId, lastLogIndex, lastLogTerm, commitIndex)
 	}
 }
 
-func (rn *RaftNode[T]) sendHeartbeat(peer peer.Peer) {
+func (rn *RaftNode) sendHeartbeat(peer peer.Peer, term uint64, leaderId string, lastLogIndex uint64, lastLogTerm uint64, commitIndex uint64) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
 	defer cancel()
-	lastLog, err := rn.storage.LoadLastLog(ctx)
-	req := rpctransport.AppendEntriesRequest[T]{
-		Term:         rn.state.persistent.currentTerm,
-		LeaderId:     rn.state.id,
-		PrevLogIndex: lastLog.Index,
-		PrevLogTerm:  lastLog.Term,
+	req := rpctransport.AppendEntriesRequest{
+		Term:         term,
+		LeaderId:     leaderId,
+		PrevLogIndex: lastLogIndex,
+		PrevLogTerm:  lastLogTerm,
 		Entries:      nil,
 		LeaderCommit: rn.state.volatile.commitIndex,
 	}
 	resp, err := rn.rpc.AppendEntries(ctx, peer, req)
 	if err != nil {
+		lg.Printf("failed to send heartbeat to %s because Error: %v\n", peer.Id, err)
 		return
 	}
-	rn.rpcCh <- rpctransport.AppendEntriesResult[T]{
-		Peer: peer,
-		Resp: resp,
+	select {
+	case rn.resultCh <- rpctransport.AppendEntriesResult{Peer: peer, Resp: resp}:
+	case <-ctx.Done():
 	}
 }
 
-func (rn *RaftNode[T]) handleVoteResult(rsp rpctransport.RequestVoteResult) {
+func (rn *RaftNode) handleVoteResult(rsp rpctransport.RequestVoteResult) {
 	if rsp.Resp.Term > rn.state.persistent.currentTerm {
+		rn.state.persistent.currentTerm = rsp.Resp.Term
+		rn.state.persistent.votedFor = ""
 		rn.assignRole(FOLLOWER)
-		if err := rn.storage.SaveState(context.Background(), rsp.Resp.Term, ""); err != nil {
-			//TODO: what should be done when state wasn't persisted successfully on stepdown
+		select {
+		case rn.snapshot <- true:
+		default:
 		}
 	}
 
@@ -215,6 +310,29 @@ func (rn *RaftNode[T]) handleVoteResult(rsp rpctransport.RequestVoteResult) {
 		rn.state.candidateState.votes++
 		if rn.state.candidateState.votes > uint16(len(rn.peers)/2) {
 			rn.assignRole(LEADER)
+		}
+	}
+}
+
+func (rn *RaftNode) takeStateSnapshot(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-rn.snapshot:
+			for {
+				select {
+				case <-rn.snapshot:
+				default:
+					goto save
+				}
+			}
+		save:
+			term := rn.state.persistent.currentTerm
+			votedFor := rn.state.persistent.votedFor
+			if err := rn.storage.SaveState(ctx, term, votedFor); err != nil {
+				lg.Println("persist state error:", err)
+			}
 		}
 	}
 }

@@ -10,20 +10,38 @@ type ElectionTimer struct {
 }
 
 func NewElectionTimer() *ElectionTimer {
+	t := time.NewTimer(0)
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
 	return &ElectionTimer{
-		timer: time.NewTimer(randomElectionTimeout()),
+		timer: t,
 	}
 }
 
 func (e *ElectionTimer) Reset() {
 	if !e.timer.Stop() {
-		<-e.timer.C
+		select {
+		case <-e.timer.C:
+		default:
+		}
 	}
 	e.timer.Reset(randomElectionTimeout())
 }
 
 func (e *ElectionTimer) C() <-chan time.Time {
 	return e.timer.C
+}
+
+func (e *ElectionTimer) Stop() {
+	e.timer.Stop()
+	select {
+	case <-e.timer.C:
+	default:
+	}
 }
 
 func randomElectionTimeout() time.Duration {

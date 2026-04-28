@@ -5,27 +5,30 @@ import (
 	"database/sql"
 	"fmt"
 
-	_ "github.com/mattn/go-sqlite3"
 	"github.com/ndbeloved/internals/log"
+	_ "modernc.org/sqlite"
 )
 
-type SQLstorage[T any] struct {
+type SQLstorage struct {
 	db *sql.DB
 }
 
-func NewStorage[T any](path string) (*SQLstorage[T], error) {
-	db, err := sql.Open("sqlite3", path)
+func NewStorage(path string) (*SQLstorage, error) {
+	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		return nil, err
 	}
-	s := &SQLstorage[T]{db: db}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	s := &SQLstorage{db: db}
 	if err := s.init(context.Background()); err != nil {
 		return nil, err
 	}
 	return s, nil
 }
 
-func (s *SQLstorage[T]) init(ctx context.Context) error {
+func (s *SQLstorage) init(ctx context.Context) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin tx: %w", err)
@@ -69,7 +72,7 @@ func (s *SQLstorage[T]) init(ctx context.Context) error {
 	return nil
 }
 
-func (s *SQLstorage[T]) SaveState(ctx context.Context, term uint64, votedForId string) error {
+func (s *SQLstorage) SaveState(ctx context.Context, term uint64, votedForId string) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -87,7 +90,7 @@ func (s *SQLstorage[T]) SaveState(ctx context.Context, term uint64, votedForId s
 	return tx.Commit()
 }
 
-func (s *SQLstorage[T]) LoadState(ctx context.Context) (LoadStateResponse, error) {
+func (s *SQLstorage) LoadState(ctx context.Context) (LoadStateResponse, error) {
 	var term uint64
 	var votedFor sql.NullString
 	var res LoadStateResponse
@@ -109,7 +112,7 @@ func (s *SQLstorage[T]) LoadState(ctx context.Context) (LoadStateResponse, error
 	return res, nil
 }
 
-func (s *SQLstorage[T]) LoadLogs(ctx context.Context, start uint64) (LoadLogsResponse[T], error) {
+func (s *SQLstorage) LoadLogs(ctx context.Context, start uint64) (LoadLogsResponse, error) {
 	query := `
 		SELECT idx, term, command FROM log
 		WHERE idx >= ? ORDER BY idx ASC
@@ -119,9 +122,9 @@ func (s *SQLstorage[T]) LoadLogs(ctx context.Context, start uint64) (LoadLogsRes
 		return nil, fmt.Errorf("reading logs: %w", err)
 	}
 	defer rows.Close()
-	var logs LoadLogsResponse[T]
+	var logs LoadLogsResponse
 	for rows.Next() {
-		var e log.LogEntry[T]
+		var e log.LogEntry
 		if err := rows.Scan(&e.Index, &e.Term, &e.Command); err != nil {
 			return nil, err
 		}
@@ -135,10 +138,10 @@ func (s *SQLstorage[T]) LoadLogs(ctx context.Context, start uint64) (LoadLogsRes
 	return logs, nil
 }
 
-func (s *SQLstorage[T]) LoadLastLog(ctx context.Context) (log.LogEntry[T], error) {
+func (s *SQLstorage) LoadLastLog(ctx context.Context) (log.LogEntry, error) {
 	var id uint64
 	var term uint64
-	var command T
+	var command []byte
 
 	query := `
 		SELECT idx, term, command FROM log
@@ -146,9 +149,9 @@ func (s *SQLstorage[T]) LoadLastLog(ctx context.Context) (log.LogEntry[T], error
 	`
 	if err := s.db.QueryRowContext(ctx, query).Scan(&id, &term, &command); err != nil {
 		if err == sql.ErrNoRows {
-			return log.LogEntry[T]{}, nil
+			return log.LogEntry{Index: 0, Term: 0}, nil
 		}
-		return log.LogEntry[T]{}, err
+		return log.LogEntry{Index: 0, Term: 0}, err
 	}
-	return log.LogEntry[T]{Index: id, Term: term, Command: command}, nil
+	return log.LogEntry{Index: id, Term: term, Command: command}, nil
 }
